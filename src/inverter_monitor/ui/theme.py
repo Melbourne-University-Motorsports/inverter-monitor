@@ -224,6 +224,11 @@ def apply_theme(app: QApplication) -> None:
             color: white;
             border: none;
         }}
+        QPushButton#primary:disabled {{
+            background: {PANEL_ALT};
+            color: {DIM};
+            border: 1px solid {BORDER};
+        }}
         QPushButton#danger {{
             background: {FAULT};
             color: white;

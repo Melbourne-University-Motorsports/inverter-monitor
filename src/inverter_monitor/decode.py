@@ -7,6 +7,7 @@ from inverter_monitor.memory_map import (
     MEMORY_CYCLE_MS,
     MEMORY_FRAME_ID,
     decode_raw,
+    raw_counts,
     unpack_memory_frame,
 )
 
@@ -219,14 +220,12 @@ class Decoder:
         if symbol is None:
             return []
         value = decode_raw(symbol, raw_u16)
-        raw_signed = raw_u16 & 0xFFFF
-        if symbol.signed and raw_signed >= 0x8000:
-            raw_signed -= 0x10000
+        raw = raw_counts(symbol, raw_u16)
         enum_name = None
         enum_description = None
         enum_id = _memory_enum(symbol.name)
         if enum_id:
-            entry = self.catalog.enums.get(enum_id, {}).get(int(raw_signed))
+            entry = self.catalog.enums.get(enum_id, {}).get(raw)
             if entry:
                 enum_name = entry.name
                 enum_description = entry.description
@@ -237,7 +236,7 @@ class Decoder:
                 message="MemoryView",
                 signal=symbol.name,
                 value=value,
-                raw=raw_signed,
+                raw=raw,
                 unit=symbol.unit,
                 enum_name=enum_name,
                 enum_description=enum_description,

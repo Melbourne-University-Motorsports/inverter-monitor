@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QDialog,
+    QFileDialog,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QTableWidget,
@@ -19,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from inverter_monitor.catalog import Catalog
+from inverter_monitor.eeprom_export import FIRMWARE_WORDS, format_rms_eeprom
 from inverter_monitor.memory_map import (
     EEPROM_GROUP_ORDER,
     DumpProgress,
@@ -28,6 +33,7 @@ from inverter_monitor.memory_map import (
     format_engineering,
     parse_engineering,
     parse_raw_word,
+    raw_counts,
     snapshot_symbols,
 )
 from inverter_monitor.store import SignalSnapshot, StoreSnapshot
@@ -167,6 +173,13 @@ class EepromPage(QWidget):
         self._loaded = 0
         self._pending: dict[int, int] = {}
         self._baseline: dict[int, int] = {}
+        self._export_symbols = [
+            symbol for symbol in self._symbols
+            if symbol.kind == "eeprom" or symbol.name in FIRMWARE_WORDS
+        ]
+        self._pull_started_at: float | None = None
+        self._pull_port = ""
+        self._export_data: bytes | None = None
         self._highlighted: set[int] = set()
         self._selected: int | None = None
         self._syncing = False
@@ -180,6 +193,9 @@ class EepromPage(QWidget):
             "Write your edits, then program EEPROM (needs Wait or Fault, enable off)."
         )
         self.push_btn.clicked.connect(self.push_requested.emit)
+        self.export_btn = QPushButton("Export TXT…")
+        self.export_btn.setToolTip("Save the last complete inverter read for RMS GUI.")
+        self.export_btn.clicked.connect(self._export_txt)
         self.status = QLabel("Start RS232.")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
@@ -200,6 +216,7 @@ class EepromPage(QWidget):
         tools = QHBoxLayout()
         tools.addWidget(self.pull_btn)
         tools.addWidget(self.push_btn)
+        tools.addWidget(self.export_btn)
         tools.addWidget(self.status, 1)
         tools.addWidget(self.dirty)
         tools.addWidget(self.hint)
@@ -307,9 +324,46 @@ class EepromPage(QWidget):
     def set_rs232_active(self, active: bool) -> None:
         self._rs232 = active
         self.pull_btn.setEnabled(active)
+        if not active:
+            self._pull_started_at = None
         if not active and self.status.text().startswith("Reading"):
             self.status.setText("Start RS232.")
         self._refresh_buttons()
+
+    def begin_pull(self, started_at: float, port: str) -> None:
+        self.invalidate_pull()
+        self._pull_started_at = started_at
+        self._pull_port = port
+
+    def invalidate_pull(self) -> None:
+        self._pull_started_at = None
+        self._export_data = None
+        self._refresh_buttons()
+
+    def _export_txt(self) -> None:
+        data = self._export_data
+        if data is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export EEPROM for RMS GUI", "inverter-eeprom.txt", "Text files (*.txt)"
+        )
+        if not filename:
+            return
+        if data is not self._export_data:
+            QMessageBox.warning(self, "EEPROM read changed", "Pull from the inverter again before exporting.")
+            return
+        if not Path(filename).suffix:
+            filename += ".txt"
+        output = QSaveFile(filename)
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            QMessageBox.warning(self, "Could not export EEPROM", output.errorString())
+            return
+        if output.write(data) != len(data):
+            output.cancelWriting()
+            QMessageBox.warning(self, "Could not export EEPROM", output.errorString())
+            return
+        if not output.commit():
+            QMessageBox.warning(self, "Could not export EEPROM", output.errorString())
 
     # -- selection + editing --------------------------------------------
 
@@ -380,7 +434,7 @@ class EepromPage(QWidget):
                 self.units_field.setText(
                     "" if current is None else format_engineering(symbol, current)
                 )
-            self.raw_field.setText("" if current is None else str(self._to_signed(symbol, current)))
+            self.raw_field.setText("" if current is None else str(raw_counts(symbol, current)))
             self.raw_hex.setText(
                 "" if current is None else f"0x{int(current) & 0xFFFF:04X}"
             )
@@ -401,13 +455,6 @@ class EepromPage(QWidget):
             self.raw_hex,
         ):
             widget.setVisible(visible)
-
-    @staticmethod
-    def _to_signed(symbol: MemorySymbol, raw_u16: int) -> int:
-        raw = int(raw_u16) & 0xFFFF
-        if symbol.signed and raw >= 0x8000:
-            raw -= 0x10000
-        return raw
 
     def _refresh_baseline_label(self, symbol: MemorySymbol) -> None:
         baseline = self._baseline.get(symbol.address)
@@ -438,7 +485,7 @@ class EepromPage(QWidget):
             return
         self._syncing = True
         try:
-            self.raw_field.setText(str(self._to_signed(symbol, raw)))
+            self.raw_field.setText(str(raw_counts(symbol, raw)))
             self.raw_hex.setText(f"0x{raw & 0xFFFF:04X}")
         finally:
             self._syncing = False
@@ -538,10 +585,37 @@ class EepromPage(QWidget):
         self.dirty.setText(f"{count} unsaved" if count else "")
         set_tone(self.dirty, "fault" if count else None)
         self.push_btn.setEnabled(self._rs232 and count > 0)
+        self.export_btn.setEnabled(self._export_data is not None)
 
     # -- live updates ----------------------------------------------------
 
-    def update_from(self, snapshot: StoreSnapshot, progress: DumpProgress) -> None:
+    def _finish_export_read(self, snapshot: StoreSnapshot, verified_through: float) -> None:
+        started_at = self._pull_started_at
+        if started_at is None:
+            return
+        words: dict[str, int] = {}
+        for symbol in self._export_symbols:
+            signal = snapshot.signals.get(symbol.key)
+            if signal is None or signal.raw is None or not started_at <= signal.last_seen <= verified_through:
+                return
+            words[symbol.name] = int(signal.raw) & 0xFFFF
+        self._export_data = format_rms_eeprom(self._export_symbols, words, datetime.now(), self._pull_port)
+        self._pull_started_at = None
+
+    def update_from(
+        self,
+        snapshot: StoreSnapshot,
+        progress: DumpProgress,
+        *,
+        pull_blocked: str | None = None,
+        verified_through: float | None = None,
+    ) -> None:
+        if pull_blocked is not None:
+            self.pull_btn.setEnabled(False)
+            self.status.setText(pull_blocked)
+            return
+        if self._rs232 and not progress.active and verified_through is not None:
+            self._finish_export_read(snapshot, verified_through)
         loaded = sum(
             1
             for symbol in self._symbols
@@ -570,6 +644,9 @@ class EepromPage(QWidget):
                 self.status.setText(f"Last snapshot: {shown}/{len(self._symbols)} words.")
             else:
                 self.status.setText("Start RS232.")
+            return
+        if self._pull_started_at is not None:
+            self.status.setText("Waiting for a complete EEPROM read. Pull again if it stalls.")
             return
         if progress.total and shown:
             if self._pending:

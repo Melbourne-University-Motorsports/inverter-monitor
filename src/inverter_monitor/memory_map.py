@@ -463,7 +463,13 @@ def load_memory_symbols(root: Path | None = None) -> tuple[MemorySymbol, ...]:
                 group=classify_group(fault_section, "memory", 6, name),
             )
         )
-    return tuple(sorted(symbols, key=lambda item: (item.kind != "eeprom", item.address, item.name)))
+    # RMS GUI saves EEPROM parameters in definition-file order.
+    eeprom = [symbol for symbol in symbols if symbol.kind == "eeprom"]
+    other = sorted(
+        (symbol for symbol in symbols if symbol.kind != "eeprom"),
+        key=lambda symbol: symbol.address,
+    )
+    return (*eeprom, *other)
 
 
 def search_symbols(
@@ -512,9 +518,7 @@ def parse_read_reply(line: str) -> tuple[int, int] | None:
 
 
 def decode_raw(symbol: MemorySymbol, raw_u16: int) -> int | float | str:
-    raw = raw_u16 & 0xFFFF
-    if symbol.signed and raw >= 0x8000:
-        raw -= 0x10000
+    raw = raw_counts(symbol, raw_u16)
     if symbol.display == "ascii":
         low = raw & 0xFF
         return chr(low) if 32 <= low < 127 else raw
@@ -523,7 +527,8 @@ def decode_raw(symbol: MemorySymbol, raw_u16: int) -> int | float | str:
     return raw
 
 
-def _signed_value(symbol: MemorySymbol, raw_u16: int) -> int:
+def raw_counts(symbol: MemorySymbol, raw_u16: int) -> int:
+    """Interpret a raw word as decimal counts before applying unit scaling."""
     raw = int(raw_u16) & 0xFFFF
     if symbol.signed and raw >= 0x8000:
         raw -= 0x10000
@@ -585,7 +590,7 @@ def engineering_decimals(symbol: MemorySymbol) -> int:
 
 def format_engineering(symbol: MemorySymbol, raw_u16: int) -> str:
     """Engineering text for the units edit box (no unit suffix)."""
-    value = _signed_value(symbol, raw_u16) * symbol.factor
+    value = raw_counts(symbol, raw_u16) * symbol.factor
     return f"{value:.{engineering_decimals(symbol)}f}"
 
 

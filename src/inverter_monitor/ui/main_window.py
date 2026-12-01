@@ -21,8 +21,12 @@ from inverter_monitor.calibration import (
     EEPROM_COMMIT_COMMAND,
     EEPROM_COMMIT_UNLOCK,
     EEPROM_STATE_ADDRESS,
+    EEPROM_STATE_IDLE,
+    EEPROM_STATE_KEYS,
     EEPROM_WRITE_ADDRESSES,
     RAM_WRITE_ADDRESSES,
+    VSM_KEYS,
+    VSM_RECYCLE,
     eeprom_persist_writes,
     read_calibration,
     write_blocked_reason,
@@ -43,7 +47,7 @@ from inverter_monitor.memory_map import (
 )
 from inverter_monitor.serial_memory import SerialMemoryViewSource
 from inverter_monitor.serial_sci import SCI_BAUD, list_serial_ports
-from inverter_monitor.store import InverterStore, first_signal, get_signal
+from inverter_monitor.store import InverterStore, StoreSnapshot, first_signal, fresh_signal, get_signal
 from inverter_monitor.transport import FramePump, LiveCanSource
 from inverter_monitor.ui.calibration import CalibrationPage
 from inverter_monitor.ui.eeprom import (
@@ -149,6 +153,7 @@ class MainWindow(QMainWindow):
         self.eeprom = EepromPage(catalog)
         self.eeprom.pull_requested.connect(self._pull_eeprom)
         self.eeprom.push_requested.connect(self._push_eeprom)
+        self._eeprom_pull_requested = False
         self.eeprom.single_read_requested.connect(self._single_read_eeprom)
         self._push_active = False
         self._push_cancelled = False
@@ -271,13 +276,11 @@ class MainWindow(QMainWindow):
             # Faults also reads the CAN module's status/fault words and error
             # counters (Gen 3 memory view) so the CAN flag has something to show.
             extra = CAN_STATUS_WATCH_ADDRESSES
-        elif current is self.eeprom:
-            extra = (EEPROM_STATE_ADDRESS,)
         elif current is self.overview or current is self.raw:
             extra = OVERVIEW_WATCH_ADDRESSES
         else:
             extra = ()
-        self.poller.set_active_addresses((*STATUS_WATCH_ADDRESSES, *extra))
+        self.poller.set_active_addresses((*STATUS_WATCH_ADDRESSES, EEPROM_STATE_ADDRESS, *extra))
 
     def _sync_eeprom_tab(self) -> None:
         index = self.tabs.indexOf(self.eeprom)
@@ -322,7 +325,8 @@ class MainWindow(QMainWindow):
         self.store = InverterStore(self.catalog)
         self._queue = queue.SimpleQueue()
         if kind == "RS232":
-            self.poller.start_dump(snapshot_addresses(self.catalog.memory_symbols))
+            self.eeprom.invalidate_pull()
+        self._eeprom_pull_requested = kind == "RS232"
         self._pump = FramePump(source, self.decoder, self.catalog, self._queue)
         self._pump.start()
         self._source_label = source.label
@@ -333,6 +337,8 @@ class MainWindow(QMainWindow):
         if self._pump is not None:
             self._pump.stop()
             self._pump = None
+        self._eeprom_pull_requested = False
+        self.poller.start_dump(())
         self.connect_btn.setText("Start")
         self._source_label = "disconnected"
         self.eeprom.set_rs232_active(False)
@@ -373,8 +379,7 @@ class MainWindow(QMainWindow):
         self._update_clear_status()
         self.graphs.update_from(snapshot)
         self.symbols.update_from(snapshot, feed)
-        self.eeprom.set_rs232_active(rs232)
-        self.eeprom.update_from(snapshot, self.poller.dump_progress())
+        self._update_eeprom(snapshot, rs232)
         self._sync_eeprom_tab()
         self.calibration.update_from(snapshot, self.source.currentText(), rs232)
         self.raw.update_from(snapshot)
@@ -515,19 +520,49 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self._invalidate_eeprom_read()
         for address, value in eeprom_persist_writes(delay, gamma):
             source.enqueue_write(address, value)
             self.calibration.note_write(address, value)
 
     def _pull_eeprom(self) -> None:
-        if self._pump is None or self.source.currentText() != "RS232":
-            QMessageBox.information(
-                self,
-                "RS232 not running",
-                "Start RS232 first. EEPROM words are Memory View reads, not CAN.",
+        self._eeprom_pull_requested = True
+
+    def _invalidate_eeprom_read(self) -> None:
+        self._eeprom_pull_requested = False
+        self.poller.start_dump(())
+        self.eeprom.invalidate_pull()
+
+    def _update_eeprom(self, snapshot: StoreSnapshot, rs232: bool) -> None:
+        self.eeprom.set_rs232_active(rs232)
+        if not rs232:
+            self.eeprom.update_from(snapshot, self.poller.dump_progress())
+            return
+        vsm = fresh_signal(snapshot, VSM_KEYS[0])
+        eeprom = fresh_signal(snapshot, *EEPROM_STATE_KEYS)
+        if vsm is not None and vsm.raw == VSM_RECYCLE:
+            blocked = "Power-cycle the inverter before pulling EEPROM."
+        elif self._push_active or (eeprom is not None and eeprom.raw != EEPROM_STATE_IDLE):
+            blocked = "Waiting for EEPROM to become idle."
+        else:
+            blocked = None
+        if blocked is not None:
+            self.poller.start_dump(())
+            self.eeprom.invalidate_pull()
+            self.eeprom.update_from(snapshot, self.poller.dump_progress(), pull_blocked=blocked)
+            return
+        if vsm is None or vsm.raw is None or eeprom is None:
+            self.eeprom.update_from(
+                snapshot, self.poller.dump_progress(), pull_blocked="Waiting for inverter status."
             )
             return
-        self.poller.start_dump(snapshot_addresses(self.catalog.memory_symbols))
+        if self._eeprom_pull_requested:
+            self.eeprom.begin_pull(snapshot.now, self._channel_text())
+            self.poller.start_dump(snapshot_addresses(self.catalog.memory_symbols))
+            self._eeprom_pull_requested = False
+        self.eeprom.update_from(
+            snapshot, self.poller.dump_progress(), verified_through=min(vsm.last_seen, eeprom.last_seen)
+        )
 
     def _single_read_eeprom(self, address: int) -> None:
         if self._pump is None or self.source.currentText() != "RS232":
@@ -590,6 +625,7 @@ class MainWindow(QMainWindow):
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
+        self._invalidate_eeprom_read()
         steps = [
             EepromPushStep(
                 address,
@@ -765,8 +801,6 @@ class MainWindow(QMainWindow):
                         setattr(source, attr, value)
                     except AttributeError:
                         pass
-            if self.source.currentText() == "RS232":
-                self.poller.start_dump(snapshot_addresses(self.catalog.memory_symbols))
         self._push_dialog = None
         self._push_active = False
         self._push_cancelled = False

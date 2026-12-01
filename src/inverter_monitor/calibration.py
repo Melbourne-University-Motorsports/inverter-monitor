@@ -284,8 +284,13 @@ def write_blocked_reason(
         return "Inverter is enabled. Disable it and sit in Wait (VSM 4)."
     if vsm == VSM_RECYCLE:
         return "VSM is Recycle Power (15). Power-cycle before writing again."
-    if vsm in {VSM_READY, VSM_RUNNING}:
-        return f"VSM is {vsm} (Ready/Running). Writes wait until Wait (4)."
+    if vsm == VSM_RUNNING:
+        return (
+            "VSM 6 (Motor Running) — the inverter is driving the motor, and Delta is "
+            "only valid with the motor not enabled. Stop, sit in Wait (4), spin it externally."
+        )
+    if vsm == VSM_READY:
+        return "VSM 5 (Ready) — the inverter is energizing. Go back to Wait (4) with enable off."
     if inverter_mode in INVERTER_MODE_LIVE:
         return (
             f"Inverter mode {inverter_mode} looks like a start/run state. "

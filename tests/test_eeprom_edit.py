@@ -97,6 +97,80 @@ def _feed_eeprom(page, raws: dict[int, int]):
     return snapshot, progress
 
 
+def test_export_txt_requires_complete_idle_read_and_uses_unedited_counts(monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    from inverter_monitor.calibration import EEPROM_STATE_ADDRESS, EEPROM_STATE_BUSY, EEPROM_STATE_IDLE
+    from inverter_monitor.decode import Decoder
+    from inverter_monitor.memory_map import MEMORY_FRAME_ID, VSM_STATE_ADDRESS, pack_memory_frame
+    from inverter_monitor.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    catalog = load_catalog()
+    window = MainWindow(catalog)
+    decoder = Decoder(catalog)
+    page = window.eeprom
+
+    def feed(address: int, raw: int, now: float) -> None:
+        payload = pack_memory_frame(address, raw)
+        updates = decoder.decode_frame(MEMORY_FRAME_ID, payload)
+        window.store.apply_frame(MEMORY_FRAME_ID, payload, updates, now=now)
+
+    def refresh(now: float) -> None:
+        window._update_eeprom(window.store.snapshot(now=now), rs232=True)
+
+    def status(vsm: int, eeprom: int, now: float) -> None:
+        feed(VSM_STATE_ADDRESS, vsm, now)
+        feed(EEPROM_STATE_ADDRESS, eeprom, now)
+        refresh(now)
+
+    window._pull_eeprom()
+    status(15, EEPROM_STATE_IDLE, 1.0)
+    assert not page.pull_btn.isEnabled()
+    assert window.poller.dump_progress().total == 0
+    status(4, EEPROM_STATE_IDLE, 2.0)
+    assert page.pull_btn.isEnabled()
+    assert window.poller.dump_progress().active
+    status(4, EEPROM_STATE_BUSY, 2.1)
+    assert not page.export_btn.isEnabled()
+    assert window.poller.dump_progress().total == 0
+
+    # The store can still hold replies from a discarded dump.
+    words = {symbol.address: 0 for symbol in catalog.memory_symbols if symbol.kind == "eeprom"}
+    words.update({0x0050: 0x2022, 0x0051: 0x1118, 0x0052: 0x204C, 0x011A: 0xFA87, 0x012A: 0xFFFF})
+    for address in words:
+        feed(address, 0, 2.2)
+    window._pull_eeprom()
+    status(4, EEPROM_STATE_IDLE, 3.0)
+    while window.poller.dump_progress().active:
+        window.poller.next_address()
+    for address, raw in words.items():
+        if address != 0x011A:
+            feed(address, raw, 3.1)
+    status(4, EEPROM_STATE_IDLE, 3.2)
+    assert not page.export_btn.isEnabled()
+    feed(0x011A, words[0x011A], 3.3)
+    refresh(3.3)
+    assert not page.export_btn.isEnabled()
+    status(4, EEPROM_STATE_IDLE, 3.4)
+    assert page.export_btn.isEnabled()
+
+    page._stage(catalog.memory_by_address[0x011A], 0)
+    output = tmp_path / "inverter-eeprom.txt"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(output.with_suffix("")), ""))
+    page.export_btn.click()
+    data = output.read_bytes()
+    assert b"# Firmware Date-code: 20221118\r\n# Firmware Version  : 204c\r\n" in data
+    _, body = data.split(b"#decimal:\r\n" + b"\r\n" * 4)
+    entries = [(line[:38].strip(), int(line[39:])) for line in body.splitlines()]
+    assert len(entries) == 96
+    assert entries[:2] == [(b"Serial_Number_EEPROM", 0), (b"Motor_Type_EEPROM", 0)]
+    assert dict(entries)[b"Gamma_Adjust_EEPROM_(Deg)_x_10"] == -1401
+    assert dict(entries)[b"CAN_ACTIVE_MSGS_EEPROM_(Hi_Word)"] == 65535
+    window.close()
+    app.processEvents()
+
+
 def test_eeprom_page_apply_marks_row_dirty_until_flashed():
     from PySide6.QtWidgets import QApplication
 

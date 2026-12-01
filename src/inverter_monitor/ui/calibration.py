@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections import deque
 
 from PySide6.QtCore import Qt, Signal
@@ -49,6 +50,12 @@ from inverter_monitor.calibration import (
 from inverter_monitor.store import StoreSnapshot
 from inverter_monitor.ui.theme import CARD_MARGINS, PAGE_MARGINS, set_tone
 from inverter_monitor.ui.widgets import Card, FlagChip
+
+
+# A Gamma write changes Delta on the inverter side, so the loop needs a round
+# trip to come back before another correction is meaningful. This is a rate
+# limit, not a per-value latch: once it expires, Next sends again.
+GAMMA_RESEND_COOLDOWN_S = 0.5
 
 
 def _how_to(*steps: str) -> QVBoxLayout:
@@ -193,7 +200,13 @@ class CalibrationPage(QWidget):
         self._peak_delay: int | None = None
         self._pending_delay: int | None = None
         self._next_gamma: int | None = None
-        self._delta_at_gamma_write: int | None = None
+        self._gamma_sent_at: float | None = None
+        self._gamma_from: int | None = None
+        # Last Gamma correction taken while Delta was valid, with the RPM it was
+        # measured at. Kept so it can be sent with the motor stopped.
+        self._staged_gamma: int | None = None
+        self._staged_delta: int | None = None
+        self._staged_rpm: int | None = None
         self._history: list[str] = []
 
         self.steps = QListWidget()
@@ -342,8 +355,9 @@ class CalibrationPage(QWidget):
         page = _StepPage(
             "Gamma adjust",
             "Spin up to about 1000 RPM and hold.",
-            "Hit Next.",
-            "Keep spinning. Hit Next again until Converged.",
+            "Hit Next. It writes the new Gamma in RAM.",
+            "Stopped the motor? The last reading is kept — Send works at rest.",
+            "Repeat until Converged.",
         )
         self.delta_card = _CountsCard("Delta resolver ×10")
         self.gamma_card = _CountsCard("Gamma adjust ×10")
@@ -366,7 +380,7 @@ class CalibrationPage(QWidget):
         self.target_rpm = QSpinBox()
         self.target_rpm.setRange(100, 8000)
         self.target_rpm.setValue(DEFAULT_TARGET_RPM)
-        self.target_rpm.valueChanged.connect(self._refresh_gamma_proposal)
+        self.target_rpm.valueChanged.connect(self._target_rpm_changed)
         target_row = QHBoxLayout()
         target_row.addWidget(QLabel("Target RPM"))
         target_row.addWidget(self.target_rpm)
@@ -450,60 +464,119 @@ class CalibrationPage(QWidget):
         return self.forward_radio.isChecked()
 
     def _gamma_goal_changed(self) -> None:
-        self._delta_at_gamma_write = None
+        # A different goal is a different correction; a value staged under the
+        # old goal must not be sendable.
+        self._staged_gamma = self._staged_delta = self._staged_rpm = None
         self._refresh_gamma_proposal()
 
-    def _gamma_step(self) -> tuple[int | None, str]:
+    def _target_rpm_changed(self) -> None:
+        self._staged_gamma = self._staged_delta = self._staged_rpm = None
+        self._refresh_gamma_proposal()
+
+    def _fresh_gamma_reading(
+        self, blocked: str | None
+    ) -> tuple[int, int, int] | None:
+        """(next Gamma, Delta, RPM) from a measurement Delta is valid for.
+
+        Delta is only valid with the motor not enabled (Software User Manual),
+        and the live Delta is only meaningful once the shaft turns. The write
+        itself does not need the motor spinning, so the reading is staged here
+        and can be sent later at rest.
+        """
         reading = self._reading
-        delta, _source = reading.delta_for_gamma(self.target_rpm.value())
-        old = reading.gamma_adjust_x10
-        if old is None or delta is None:
-            return None, "wait"
-        goal = gamma_goal_x10(self._forward_selected())
-        nxt = next_gamma_adjust(old, delta, goal)
-        if gamma_converged(delta, goal):
-            return nxt, "done"
+        if blocked is not None:
+            return None
         speed = reading.speed_rpm
         if speed is None or abs(speed) < DIRECTION_MIN_RPM:
-            return nxt, "spin"
-        if self._delta_at_gamma_write is not None and delta == self._delta_at_gamma_write:
-            return nxt, "hold"
-        return nxt, "go"
+            return None
+        delta, _source = reading.delta_for_gamma(self.target_rpm.value())
+        if delta is None or reading.gamma_adjust_x10 is None:
+            return None
+        goal = gamma_goal_x10(self._forward_selected())
+        return next_gamma_adjust(reading.gamma_adjust_x10, delta, goal), delta, speed
+
+    def _cooldown_remaining(self) -> float:
+        if self._gamma_sent_at is None:
+            return 0.0
+        return max(0.0, GAMMA_RESEND_COOLDOWN_S - (time.monotonic() - self._gamma_sent_at))
 
     def _refresh_gamma_proposal(self) -> None:
-        nxt, reason = self._gamma_step()
-        self._next_gamma = nxt
-        if nxt is None:
-            self.apply_gamma_btn.setText("Next")
-        else:
-            self.apply_gamma_btn.setText(f"Next  →  {nxt}")
-        notes = {
-            "wait": "Waiting for Delta and Gamma.",
-            "spin": f"Spin near {self.target_rpm.value()} RPM.",
-            "hold": "Keep spinning.",
-            "go": "",
-            "done": "",
-        }
-        self.gamma_status.setText(notes.get(reason, ""))
-        self.gamma_status.setVisible(bool(notes.get(reason, "")))
-        blocked = write_blocked_reason(
-            self._reading.vsm, self._reading.enable, self._reading.inverter_mode
+        reading = self._reading
+        blocked = write_blocked_reason(reading.vsm, reading.enable, reading.inverter_mode)
+        fresh = self._fresh_gamma_reading(blocked)
+        if fresh is not None:
+            self._staged_gamma, self._staged_delta, self._staged_rpm = fresh
+        goal = gamma_goal_x10(self._forward_selected())
+        converged = self._staged_delta is not None and gamma_converged(self._staged_delta, goal)
+        # At rest the staged value is the write; once the readback shows it,
+        # sending it again would write the same number.
+        applied = (
+            fresh is None
+            and self._staged_gamma is not None
+            and reading.gamma_adjust_x10 == self._staged_gamma
         )
-        self.apply_gamma_btn.setEnabled(self._rs232 and blocked is None and reason == "go")
+        cooldown = self._cooldown_remaining()
+        self._next_gamma = self._staged_gamma
+
+        if converged:
+            self.apply_gamma_btn.setText("Converged")
+        elif self._staged_gamma is None:
+            self.apply_gamma_btn.setText("Next")
+        elif fresh is None:
+            self.apply_gamma_btn.setText(f"Send  →  {self._staged_gamma}")
+        else:
+            self.apply_gamma_btn.setText(f"Next  →  {self._staged_gamma}")
+
+        # A greyed button always says why. The Setup banner is on another step,
+        # so the reason has to be repeated here or the button is silent.
+        if blocked is not None:
+            note = blocked
+        elif not self._rs232:
+            note = "Start RS232 — writes need it."
+        elif converged:
+            note = "Converged — nothing left to send."
+        elif cooldown > 0.0:
+            note = f"Sent. Next in {cooldown:.1f} s."
+        elif self._staged_gamma is None:
+            note = f"Spin near {self.target_rpm.value()} RPM to read Delta."
+        elif applied:
+            note = "Written — spin again to measure the new Delta."
+        elif fresh is None:
+            note = f"Measured at {self._staged_rpm} RPM — send it now, or spin again."
+        else:
+            note = ""
+        self.gamma_status.setText(note)
+        self.gamma_status.setVisible(bool(note))
+        self.apply_gamma_btn.setEnabled(
+            self._rs232
+            and blocked is None
+            and not converged
+            and not applied
+            and cooldown <= 0.0
+            and self._staged_gamma is not None
+        )
 
     def _apply_gamma(self) -> None:
-        nxt, reason = self._gamma_step()
-        if nxt is None or reason != "go":
+        value = self._staged_gamma
+        if value is None or not self._rs232 or self._cooldown_remaining() > 0.0:
             return
-        delta, _source = self._reading.delta_for_gamma(self.target_rpm.value())
-        self._delta_at_gamma_write = delta
-        self.ram_write_requested.emit(GAMMA_ADJUST_ADDRESS, encode_u16(nxt))
+        if write_blocked_reason(
+            self._reading.vsm, self._reading.enable, self._reading.inverter_mode
+        ):
+            return
+        self._gamma_sent_at = time.monotonic()
+        self._gamma_from = self._reading.gamma_adjust_x10
+        self.ram_write_requested.emit(GAMMA_ADJUST_ADDRESS, encode_u16(value))
         self._refresh_gamma_proposal()
 
     def note_write(self, address: int, value: int) -> None:
         signed = value if value < 0x8000 else value - 0x10000
         if address == GAMMA_ADJUST_ADDRESS:
-            line = f"Gamma ← {signed}"
+            old, self._gamma_from = self._gamma_from, None
+            if old is not None and old != signed:
+                line = f"Gamma {old} → {signed}"
+            else:
+                line = f"Gamma ← {signed}"
         elif address == RESOLVER_DELAY_COMMAND_ADDRESS:
             line = f"Delay ← {value}"
         elif address == GAMMA_ADJUST_EEPROM_ADDRESS:
@@ -622,12 +695,15 @@ class CalibrationPage(QWidget):
 
     def _update_gamma(self, reading: CalibrationReading) -> None:
         delta, source = reading.delta_for_gamma(self.target_rpm.value())
-        self.delta_card.set_counts(delta, source)
+        stopped = reading.speed_rpm is None or abs(reading.speed_rpm) < DIRECTION_MIN_RPM
+        self.delta_card.set_counts(delta, "motor stopped" if stopped else source)
         self.gamma_card.set_counts(reading.gamma_adjust_x10)
         self.gamma_speed_card.set_counts(reading.speed_rpm)
-        goal = gamma_goal_x10(self._forward_selected())
-        self.gamma_converged_chip.set_state(None if delta is None else gamma_converged(delta, goal))
         self._refresh_gamma_proposal()
+        goal = gamma_goal_x10(self._forward_selected())
+        self.gamma_converged_chip.set_state(
+            None if self._staged_delta is None else gamma_converged(self._staged_delta, goal)
+        )
 
     def _update_save(self, reading: CalibrationReading) -> None:
         busy = reading.eeprom_state == EEPROM_STATE_BUSY

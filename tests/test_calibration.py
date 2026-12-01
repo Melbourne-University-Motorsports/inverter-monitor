@@ -101,8 +101,11 @@ def test_writes_allowed_in_wait_blocked_when_enabled_or_running():
     assert write_blocked_reason(None, None, None, kind="eeprom") is not None
     assert write_blocked_reason(VSM_WAIT, 0, 1, kind="eeprom") is None
     assert "enabled" in write_blocked_reason(VSM_WAIT, 1, 1).lower()
-    assert "Ready/Running" in write_blocked_reason(VSM_READY, 0, 1)
-    assert "Ready/Running" in write_blocked_reason(VSM_RUNNING, 0, 1)
+    assert "Ready" in write_blocked_reason(VSM_READY, 0, 1)
+    # VSM 6 is Motor Running: the reason has to say so and why Delta is unusable.
+    running = write_blocked_reason(VSM_RUNNING, 0, 1)
+    assert "Motor Running" in running
+    assert "Delta" in running
     assert "start/run" in write_blocked_reason(VSM_WAIT, 0, 6).lower()
     assert write_blocked_reason(VSM_FAULT, 0, 1, kind="eeprom") is None
     assert "enabled" in write_blocked_reason(VSM_FAULT, 1, 1, kind="eeprom").lower()

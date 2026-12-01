@@ -42,6 +42,9 @@ discharge 0x0087, last-run-fault 0x005D, limit-flags 0x005C, status/faults
 
 1. **Read & Dump**: On RS232 connection, the monitor automatically walks all
    EEPROM parameters in the background to build the baseline table.
+   **Export TXT…** saves a complete read in the RMS GUI decimal text format.
+   After programming, power-cycle the inverter and use **Pull from inverter**
+   before exporting again.
 2. **Edit & Validate**: Values can be edited in engineering units or hex. Changes
    are validated against acceptable ranges and marked dirty with visual highlighting.
 3. **Review & Push**: Clicking **Push to inverter** opens a diff confirmation modal

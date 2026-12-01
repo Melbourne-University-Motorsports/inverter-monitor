@@ -1,4 +1,5 @@
 import os
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -6,6 +7,7 @@ from PySide6.QtWidgets import QApplication
 
 from inverter_monitor.catalog import load_catalog
 from inverter_monitor.calibration import EEPROM_STATE_ADDRESS
+from inverter_monitor.ui.calibration import GAMMA_RESEND_COOLDOWN_S
 from inverter_monitor.cli import build_parser
 from inverter_monitor.decode import Decoder
 from inverter_monitor.memory_map import (
@@ -221,7 +223,8 @@ def test_tab_poll_set_preserves_symbols_watch_list():
 
     extra_name = "Commanded_Speed_(RPM)"
     extra_address = 0x0096
-    overview_poll = (*STATUS_WATCH_ADDRESSES, *OVERVIEW_WATCH_ADDRESSES)
+    status_poll = (*STATUS_WATCH_ADDRESSES, EEPROM_STATE_ADDRESS)
+    overview_poll = (*status_poll, *OVERVIEW_WATCH_ADDRESSES)
     assert window.tabs.currentWidget() is window.overview
     assert window.poller.poll_addresses() == overview_poll
     assert window.watch_list.addresses() == ()
@@ -231,7 +234,7 @@ def test_tab_poll_set_preserves_symbols_watch_list():
 
     window.tabs.setCurrentWidget(window.symbols)
     app.processEvents()
-    assert window.poller.poll_addresses() == STATUS_WATCH_ADDRESSES
+    assert window.poller.poll_addresses() == status_poll
     assert VSM_STATE_ADDRESS in window.poller.poll_addresses()
     window.symbols.search.setText("commanded_speed")
     app.processEvents()
@@ -269,13 +272,13 @@ def test_tab_poll_set_preserves_symbols_watch_list():
     assert extra_address in window.watch_list.addresses()
     # Faults reads the POST/RUN words plus the CAN module's own status registers.
     assert window.poller.poll_addresses() == (
-        *STATUS_WATCH_ADDRESSES,
+        *status_poll,
         *CAN_STATUS_WATCH_ADDRESSES,
     )
 
     window.tabs.setCurrentWidget(window.eeprom)
     app.processEvents()
-    assert window.poller.poll_addresses() == (*STATUS_WATCH_ADDRESSES, EEPROM_STATE_ADDRESS)
+    assert window.poller.poll_addresses() == status_poll
 
     window.tabs.setCurrentWidget(window.calibration)
     app.processEvents()
@@ -310,7 +313,7 @@ def test_tab_poll_set_preserves_symbols_watch_list():
     ]
     # Reload installs the starter set the home screen reads; it does not clear.
     assert window.watch_list.addresses() == RELOAD_WATCH_ADDRESSES
-    assert window.poller.poll_addresses() == RELOAD_WATCH_ADDRESSES
+    assert window.poller.poll_addresses() == overview_poll
     assert not window.symbols.reload_btn.isEnabled()
     window.close()
     app.processEvents()
@@ -332,11 +335,135 @@ def test_calibration_proposes_next_gamma_from_ram_reads():
     assert window.calibration.apply_gamma_btn.isEnabled()
     assert "0" in window.calibration.apply_gamma_btn.text()
     assert "CONVERGED ON" not in window.calibration.gamma_converged_chip.text()
-    window.calibration._delta_at_gamma_write = 800
+    assert not window.calibration.program_btn.isEnabled()
+
+    # Clicking Next sends, then rate-limits: greyed with a live countdown, and
+    # enabled again once the window passes. Delta does not have to change.
+    # Drive the real write path: MainWindow validates and enqueues, then logs.
+    sent: list[tuple[int, int]] = []
+
+    class _FakeSource:
+        last_write_ok = False
+        last_write_error = None
+        last_write_address = None
+
+        def enqueue_write(self, address, value) -> None:
+            sent.append((address, value))
+            _FakeSource.last_write_address = address
+
+    fake = _FakeSource()
+    window._timer.stop()
+    window._pump = types.SimpleNamespace(source=fake, lost_reason=None, stop=lambda: None)
+    window.source.setCurrentText("RS232")
+    window.calibration.apply_gamma_btn.click()
+    app.processEvents()
+    assert sent and sent[-1][0] == 0x0010
     window.calibration.update_from(window.store.snapshot(now=now), "RS232", True)
     assert not window.calibration.apply_gamma_btn.isEnabled()
-    assert "Keep spinning" in window.calibration.gamma_status.text()
-    assert not window.calibration.program_btn.isEnabled()
+    assert "Next in" in window.calibration.gamma_status.text()
+    assert "Keep spinning" not in window.calibration.gamma_status.text()
+
+    # Once the cooldown elapses the button is live again on the same Delta.
+    window.calibration._gamma_sent_at -= GAMMA_RESEND_COOLDOWN_S + 0.01
+    window.calibration.update_from(window.store.snapshot(now=now), "RS232", True)
+    assert window.calibration.apply_gamma_btn.isEnabled()
+    window.calibration.apply_gamma_btn.click()
+    app.processEvents()
+    assert len(sent) == 2
+
+    # The log names the change, not just the new value.
+    assert "Gamma" in window.calibration.gamma_log.toPlainText()
+
+    # When the write is not sendable the button says why instead of sitting grey.
+    window.calibration.update_from(window.store.snapshot(now=now), "RS232", False)
+    assert not window.calibration.apply_gamma_btn.isEnabled()
+    assert "RS232" in window.calibration.gamma_status.text()
+
+    # Motor Running (VSM 6): Next stays off even with RS232 up and no cooldown,
+    # because Delta is only valid with the motor not enabled.
+    window.calibration._gamma_sent_at = None
+    payload = pack_memory_frame(0x0093, 6)
+    updates = decoder.decode_frame(MEMORY_FRAME_ID, payload)
+    window.store.apply_frame(MEMORY_FRAME_ID, payload, updates, now=now, name="Memory_View")
+    window.calibration.update_from(window.store.snapshot(now=now), "RS232", True)
+    assert not window.calibration.apply_gamma_btn.isEnabled()
+    assert "Motor Running" in window.calibration.gamma_status.text()
+    window.close()
+    app.processEvents()
+
+
+def test_calibration_gamma_send_at_rest_after_measurement():
+    catalog = load_catalog()
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    window = MainWindow(catalog)
+    decoder = Decoder(catalog)
+    now = 1.0
+
+    def feed(address: int, raw: int, at: float) -> None:
+        payload = pack_memory_frame(address, raw)
+        updates = decoder.decode_frame(MEMORY_FRAME_ID, payload)
+        window.store.apply_frame(MEMORY_FRAME_ID, payload, updates, now=at, name="Memory_View")
+
+    # Spinning at 1200 RPM, inverter disabled: Delta 800 is a usable measurement.
+    for address, raw in (
+        (0x0010, 100),
+        (0x0089, 800),
+        (0x0097, 1200),
+        (0x0093, 4),
+        (0x0094, 0),
+        (0x0092, 1),
+    ):
+        feed(address, raw, now)
+    window.calibration.update_from(window.store.snapshot(now=now), "RS232", True)
+    assert window.calibration.next_gamma == 0
+    assert "Next" in window.calibration.apply_gamma_btn.text()
+
+    # Motor stops below the 300 RPM measurement floor: the staged correction
+    # survives and Send stays live at rest, like the Delay writes.
+    later = 2.0
+    feed(0x0097, 0, later)
+    window.calibration.update_from(window.store.snapshot(now=later), "RS232", True)
+    assert window.calibration.next_gamma == 0
+    assert "Send" in window.calibration.apply_gamma_btn.text()
+    assert window.calibration.apply_gamma_btn.isEnabled()
+    assert "1200 RPM" in window.calibration.gamma_status.text()
+
+    sent: list[tuple[int, int]] = []
+
+    class _FakeSource:
+        last_write_ok = False
+        last_write_error = None
+        last_write_address = None
+
+        def enqueue_write(self, address, value) -> None:
+            sent.append((address, value))
+            _FakeSource.last_write_address = address
+
+    window._timer.stop()
+    window._pump = types.SimpleNamespace(source=_FakeSource(), lost_reason=None, stop=lambda: None)
+    window.source.setCurrentText("RS232")
+    window.calibration.apply_gamma_btn.click()
+    app.processEvents()
+    assert sent == [(0x0010, 0)]
+
+    # The readback closes the loop: same value on the wire and in RAM → nothing
+    # left to send until the motor spins again.
+    later = 2.5
+    feed(0x0010, 0, later)
+    window.calibration._gamma_sent_at = None
+    window.calibration.update_from(window.store.snapshot(now=later), "RS232", True)
+    assert window.calibration.next_gamma == 0
+    assert not window.calibration.apply_gamma_btn.isEnabled()
+    assert "Written" in window.calibration.gamma_status.text()
+
+    # Motor Running still blocks the send, at rest or not.
+    later = 3.0
+    feed(0x0093, 6, later)
+    window.calibration._gamma_sent_at = None
+    window.calibration.update_from(window.store.snapshot(now=later), "RS232", True)
+    assert not window.calibration.apply_gamma_btn.isEnabled()
+    assert "Motor Running" in window.calibration.gamma_status.text()
     window.close()
     app.processEvents()
 
