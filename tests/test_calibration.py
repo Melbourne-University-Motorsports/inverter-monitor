@@ -104,7 +104,8 @@ def test_writes_allowed_in_wait_blocked_when_enabled_or_running():
     assert "Ready/Running" in write_blocked_reason(VSM_READY, 0, 1)
     assert "Ready/Running" in write_blocked_reason(VSM_RUNNING, 0, 1)
     assert "start/run" in write_blocked_reason(VSM_WAIT, 0, 6).lower()
-    assert "Fault" in write_blocked_reason(VSM_FAULT, 0, 1, kind="eeprom")
+    assert write_blocked_reason(VSM_FAULT, 0, 1, kind="eeprom") is None
+    assert "enabled" in write_blocked_reason(VSM_FAULT, 1, 1, kind="eeprom").lower()
     assert write_blocked_reason(VSM_FAULT, 0, 1, kind="ram") is None
     assert "Recycle" in write_blocked_reason(VSM_RECYCLE, 0, 1)
     assert "Wait" in write_blocked_reason(0, 0, 1, kind="eeprom")

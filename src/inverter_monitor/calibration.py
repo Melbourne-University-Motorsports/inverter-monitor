@@ -273,9 +273,12 @@ def write_blocked_reason(
 ) -> str | None:
     """Why a Memory View write must not go out.
 
-    CAN EEPROM params are writable only while the motor is not enabled.
-    Wait (VSM 4) is this bench's idle — do not treat 4 as forbidden.
-    Ready/Running (5/6), enable on, and Inverter_Mode start/run states are.
+    CAN EEPROM params are writable only while the motor is not enabled
+    (CAN Protocol Rev 6.3 §2.3.4). Software User Manual Rev 3.6 §9.6.2 also
+    requires Program EEPROM while in Fault (VSM 7) to accept POST 26
+    (EEPROM Update Required), and 12 V-only bench flashing without HV sits in
+    Fault (7) after pre-charge timeout / UV. Ready/Running (5/6), Recycle (15),
+    enable on, and Inverter_Mode start/run states remain blocked.
     """
     if enable not in (None, 0, False):
         return "Inverter is enabled. Disable it and sit in Wait (VSM 4)."
@@ -289,11 +292,9 @@ def write_blocked_reason(
             "Stop first (Wait / Stop), then write."
         )
     if kind == "eeprom" and vsm is None:
-        return "VSM unknown — will not program EEPROM until Wait (4) is confirmed."
-    if kind == "eeprom" and vsm == VSM_FAULT:
-        return "VSM is Fault (7). Clear faults before programming EEPROM."
-    if kind == "eeprom" and vsm != VSM_WAIT:
-        return f"VSM is {vsm}. Program EEPROM only in Wait (4) with enable off."
+        return "VSM unknown — will not program EEPROM until Wait (4) or Fault (7) is confirmed."
+    if kind == "eeprom" and vsm not in (VSM_WAIT, VSM_FAULT):
+        return f"VSM is {vsm}. Program EEPROM only in Wait (4) or Fault (7) with enable off."
     return None
 
 

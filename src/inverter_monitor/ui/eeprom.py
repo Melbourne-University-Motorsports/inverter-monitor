@@ -176,7 +176,9 @@ class EepromPage(QWidget):
         self.pull_btn.clicked.connect(self.pull_requested.emit)
         self.push_btn = QPushButton("Push to inverter")
         self.push_btn.setObjectName("danger")
-        self.push_btn.setToolTip("Write your edits, then program EEPROM (needs Wait, enable off).")
+        self.push_btn.setToolTip(
+            "Write your edits, then program EEPROM (needs Wait or Fault, enable off)."
+        )
         self.push_btn.clicked.connect(self.push_requested.emit)
         self.status = QLabel("Start RS232.")
         self.status.setObjectName("muted")

@@ -46,7 +46,7 @@ discharge 0x0087, last-run-fault 0x005D, limit-flags 0x005C, status/faults
    are validated against acceptable ranges and marked dirty with visual highlighting.
 3. **Review & Push**: Clicking **Push to inverter** opens a diff confirmation modal
    listing each modified address. The push sequence enforces that the inverter is
-   in **VSM Wait (4)** and **Inverter Disabled (0)** before transmitting individual
+   in **VSM Wait (4)** or **Fault (7)** and **Inverter Disabled (0)** before transmitting individual
    `wm` frames and issuing the EEPROM commit command pair (`wm0000=5a0f` / `wm0001=0059`).
 
 [^sw-manual]: Software User Manual Rev 3.6 §§5–7, App. A–L

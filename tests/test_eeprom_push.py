@@ -64,14 +64,14 @@ class _AutoYes:
         return QMessageBox.StandardButton.Yes
 
 
-def _window_with_edits(edits: list[tuple[int, int]]):
+def _window_with_edits(edits: list[tuple[int, int]], *, vsm: int = 4):
     import inverter_monitor.ui.main_window as mw
 
     app = QApplication.instance() or QApplication([])
     catalog = load_catalog()
     window = MainWindow(catalog)
     decoder = Decoder(catalog)
-    for address, raw in ((0x0093, 4), (0x0094, 0), (0x0092, 0), *edits):
+    for address, raw in ((0x0093, vsm), (0x0094, 0), (0x0092, 0), *edits):
         payload = pack_memory_frame(address, raw)
         window.store.apply_frame(
             MEMORY_FRAME_ID, payload, decoder.decode_frame(MEMORY_FRAME_ID, payload), now=1.0
@@ -102,6 +102,21 @@ def test_push_sends_every_word_and_the_commit_pair(monkeypatch):
     window._push_eeprom()
     app.processEvents()
     assert source.queued, "push should enqueue the edited word"
+    _drive(window, source)
+    assert source.sent == [(0x0117, 5), (0x0000, 0x5A0F), (0x0001, 0x0059)]
+    assert window._push_dialog is not None
+    assert window._push_dialog.done_btn.isEnabled()
+    window.close()
+
+
+def test_push_allowed_in_vsm_fault(monkeypatch):
+    import inverter_monitor.ui.main_window as mw
+
+    monkeypatch.setattr(mw, "QMessageBox", _AutoYes)
+    app, window, source = _window_with_edits([(0x0117, 5)], vsm=7)
+    window._push_eeprom()
+    app.processEvents()
+    assert source.queued, "push should be allowed in VSM Fault (7) when disabled"
     _drive(window, source)
     assert source.sent == [(0x0117, 5), (0x0000, 0x5A0F), (0x0001, 0x0059)]
     assert window._push_dialog is not None

@@ -398,7 +398,7 @@ class CalibrationPage(QWidget):
         page = _StepPage(
             "EEPROM",
             "Only if Delay and Gamma need to survive a power cycle.",
-            "Wait, enable off, then Program EEPROM.",
+            "Wait or Fault, enable off, then Program EEPROM.",
             "After: Recycle Power → off 20–30 s → on.",
         )
         self.ram_vs_eeprom = QLabel("Start RS232.")
