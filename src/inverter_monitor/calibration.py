@@ -44,6 +44,8 @@ DEFAULT_RESOLVER_DELAY = 1100
 MAX_RESOLVER_DELAY = 6250
 GAMMA_GOAL_X10 = 900
 GAMMA_TOLERANCE_X10 = 7
+MIN_GAMMA_ADJUST_X10 = -3600
+MAX_GAMMA_ADJUST_X10 = 3600
 DEFAULT_TARGET_RPM = 1000
 DIRECTION_MIN_RPM = 300
 HAND_TURN_RPM = 20
@@ -124,6 +126,10 @@ def clamp_delay(value: int) -> int:
     return max(0, min(MAX_RESOLVER_DELAY, int(value)))
 
 
+def clamp_gamma_x10(value: int) -> int:
+    return max(MIN_GAMMA_ADJUST_X10, min(MAX_GAMMA_ADJUST_X10, int(value)))
+
+
 def wrap_error_x10(error: int) -> int:
     """Fold a Deg×10 error into (-1800, 1800]. 2700 and −900 are the same angle."""
     wrapped = int(error) % 3600
@@ -132,9 +138,14 @@ def wrap_error_x10(error: int) -> int:
     return wrapped
 
 
+def gamma_error_x10(delta_x10: int, goal_x10: int) -> int:
+    """Wrapped signed error (delta − goal) in Deg×10."""
+    return wrap_error_x10(int(delta_x10) - int(goal_x10))
+
+
 def next_gamma_adjust(old_gamma_x10: int, delta_x10: int, goal_x10: int) -> int:
     """New Gamma Adjust (Deg)×10. Same as RMS: old + delta − goal, with wrap."""
-    return int(old_gamma_x10) + wrap_error_x10(int(delta_x10) - int(goal_x10))
+    return int(old_gamma_x10) + gamma_error_x10(delta_x10, goal_x10)
 
 
 def gamma_goal_x10(forward: bool) -> int:
@@ -142,7 +153,19 @@ def gamma_goal_x10(forward: bool) -> int:
 
 
 def gamma_converged(delta_x10: int, goal_x10: int, tolerance: int = GAMMA_TOLERANCE_X10) -> bool:
-    return abs(wrap_error_x10(int(delta_x10) - int(goal_x10))) <= int(tolerance)
+    return abs(gamma_error_x10(delta_x10, goal_x10)) <= int(tolerance)
+
+
+def direction_matches_goal(
+    speed_rpm: int | None,
+    forward_goal: bool,
+    min_rpm: int = HAND_TURN_RPM,
+) -> bool | None:
+    """Whether the observed shaft spin direction matches the selected Forward/Reverse goal."""
+    forward = inferred_forward(speed_rpm, min_rpm=min_rpm)
+    if forward is None:
+        return None
+    return forward == bool(forward_goal)
 
 
 def angle_delta_x10(previous: int, current: int) -> int:
@@ -244,24 +267,59 @@ def gamma_follows_forward(samples: list[tuple[int, int]]) -> bool | None:
     return None
 
 
+@dataclass(frozen=True)
+class SpeedAgreement:
+    state: str  # "waiting" | "ok" | "fault"
+    badge: str
+    detail: str
+
+
+def evaluate_speed_agreement(
+    feedback_rpm: int | None,
+    voltage_rpm: int | None,
+    min_rpm: int = DIRECTION_MIN_RPM,
+) -> SpeedAgreement:
+    if feedback_rpm is None:
+        return SpeedAgreement("waiting", "WAITING", "Waiting for Feedback Speed.")
+    if voltage_rpm is None:
+        return SpeedAgreement("waiting", "RS232 ONLY", "not available over CAN — use RS232")
+    if abs(feedback_rpm) < min_rpm:
+        return SpeedAgreement(
+            "waiting",
+            f"NEED ≥ {min_rpm} RPM",
+            f"Spin faster (need ~{min_rpm} RPM).",
+        )
+    if abs(voltage_rpm) < min_rpm / 2:
+        return SpeedAgreement(
+            "fault",
+            "LOW BACK-EMF",
+            "Voltage speed is too low — spin faster, or the phases are wrong.",
+        )
+    if (feedback_rpm > 0) != (voltage_rpm > 0):
+        return SpeedAgreement(
+            "fault",
+            "SIGNS DISAGREE",
+            "Signs disagree — swap two motor phase leads.",
+        )
+    if abs(abs(feedback_rpm) - abs(voltage_rpm)) > max(200, 0.4 * abs(feedback_rpm)):
+        return SpeedAgreement(
+            "fault",
+            "MAGNITUDE MISMATCH",
+            "Magnitudes disagree — resolver type or motor-type EEPROM may be wrong.",
+        )
+    return SpeedAgreement(
+        "ok",
+        "SPEEDS AGREE",
+        "Feedback Speed and Voltage Feedback Speed agree.",
+    )
+
+
 def speeds_agree(
     feedback_rpm: int | None,
     voltage_rpm: int | None,
     min_rpm: int = DIRECTION_MIN_RPM,
 ) -> str:
-    if feedback_rpm is None:
-        return "Waiting for Feedback Speed."
-    if voltage_rpm is None:
-        return "not available over CAN — use RS232"
-    if abs(feedback_rpm) < min_rpm:
-        return f"Spin faster (need ~{min_rpm} RPM)."
-    if abs(voltage_rpm) < min_rpm / 2:
-        return "Voltage speed is too low — spin faster, or the phases are wrong."
-    if (feedback_rpm > 0) != (voltage_rpm > 0):
-        return "Signs disagree — swap two motor phase leads."
-    if abs(abs(feedback_rpm) - abs(voltage_rpm)) > max(200, 0.4 * abs(feedback_rpm)):
-        return "Magnitudes disagree — resolver type or motor-type EEPROM may be wrong."
-    return "Feedback Speed and Voltage Feedback Speed agree."
+    return evaluate_speed_agreement(feedback_rpm, voltage_rpm, min_rpm=min_rpm).detail
 
 
 def write_blocked_reason(

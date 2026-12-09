@@ -14,10 +14,14 @@ from inverter_monitor.calibration import (
     VSM_RUNNING,
     VSM_WAIT,
     clamp_delay,
+    clamp_gamma_x10,
+    direction_matches_goal,
     encode_u16,
     eeprom_commit_frames,
     eeprom_persist_writes,
+    evaluate_speed_agreement,
     gamma_converged,
+    gamma_error_x10,
     gamma_follows_forward,
     next_gamma_adjust,
     wrap_error_x10,
@@ -112,3 +116,28 @@ def test_writes_allowed_in_wait_blocked_when_enabled_or_running():
     assert write_blocked_reason(VSM_FAULT, 0, 1, kind="ram") is None
     assert "Recycle" in write_blocked_reason(VSM_RECYCLE, 0, 1)
     assert "Wait" in write_blocked_reason(0, 0, 1, kind="eeprom")
+
+
+def test_gamma_error_clamp_and_direction_helpers():
+    assert clamp_gamma_x10(-5000) == -3600
+    assert clamp_gamma_x10(5000) == 3600
+    assert clamp_gamma_x10(-8) == -8
+    assert gamma_error_x10(800, 900) == -100
+    assert gamma_error_x10(2700, -900) == 0
+    assert direction_matches_goal(None, True) is None
+    assert direction_matches_goal(5, True) is None
+    assert direction_matches_goal(400, True) is True
+    assert direction_matches_goal(-400, True) is False
+    assert direction_matches_goal(-400, False) is True
+
+
+def test_evaluate_speed_agreement_states():
+    assert evaluate_speed_agreement(None, None).state == "waiting"
+    assert evaluate_speed_agreement(100, 100).state == "waiting"
+    assert evaluate_speed_agreement(600, 580).state == "ok"
+    swapped = evaluate_speed_agreement(600, -580)
+    assert swapped.state == "fault"
+    assert "swap" in swapped.detail.lower()
+    mismatch = evaluate_speed_agreement(1000, 300)
+    assert mismatch.state == "fault"
+    assert "magnitudes" in mismatch.detail.lower()
