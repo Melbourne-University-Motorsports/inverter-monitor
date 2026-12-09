@@ -498,3 +498,85 @@ def test_calibration_eeprom_program_enabled_in_wait():
     assert "programming" in window.calibration.ram_vs_eeprom.text().lower()
     window.close()
     app.processEvents()
+
+
+def test_calibration_manual_overrides_direction_warning_and_step_nav():
+    catalog = load_catalog()
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    window = MainWindow(catalog)
+    decoder = Decoder(catalog)
+    now = 1.0
+
+    def feed(address: int, raw: int) -> None:
+        payload = pack_memory_frame(address, raw)
+        updates = decoder.decode_frame(MEMORY_FRAME_ID, payload)
+        window.store.apply_frame(MEMORY_FRAME_ID, payload, updates, now=now, name="Memory_View")
+
+    # Wait (4), enable off, RAM differs from EEPROM, spinning reverse while Forward selected
+    for address, raw in (
+        (0x0005, 1150),
+        (0x0118, 1100),
+        (0x0010, 0xFFF6),  # -10
+        (0x011A, 0xFFF8),  # -8
+        (0x0089, 895),
+        (0x0097, 0xFD44),  # -700 RPM
+        (0x0093, 4),
+        (0x0094, 0),
+        (0x0092, 1),
+    ):
+        feed(address, raw)
+
+    sent: list[tuple[int, int]] = []
+
+    class _FakeSource:
+        last_write_ok = False
+        last_write_error = None
+        last_write_address = None
+
+        def enqueue_write(self, address, value) -> None:
+            sent.append((address, value))
+
+    window._timer.stop()
+    window._pump = types.SimpleNamespace(source=_FakeSource(), lost_reason=None, stop=lambda: None)
+    window.source.setCurrentText("RS232")
+    window.calibration.update_from(window.store.snapshot(now=now), "RS232", True)
+
+    # Direction mismatch banner shows because shaft is -700 RPM with Forward selected
+    assert not window.calibration.direction_mismatch_banner.isHidden()
+    window.calibration.reverse_radio.setChecked(True)
+    app.processEvents()
+    assert window.calibration.direction_mismatch_banner.isHidden()
+
+    # Manual Delay write
+    window.calibration.delay_spin.setValue(1234)
+    window.calibration.write_delay_btn.click()
+    app.processEvents()
+    assert (0x0005, 1234) in sent
+
+    # Manual Gamma write (signed -25 -> 0xFFE7)
+    window.calibration.manual_gamma_spin.setValue(-25)
+    window.calibration.write_manual_gamma_btn.click()
+    app.processEvents()
+    assert (0x0010, (-25) & 0xFFFF) in sent
+
+    # Revert RAM to EEPROM writes saved EEPROM Delay (1100) and Gamma (-8 -> 0xFFF8)
+    sent.clear()
+    assert window.calibration.session.revert_btn.isEnabled()
+    window.calibration.session.revert_btn.click()
+    app.processEvents()
+    assert (0x0005, 1100) in sent
+    assert (0x0010, (-8) & 0xFFFF) in sent
+
+    # Step nav skips Step 2 when SIN/COS skip_delay is checked
+    window.calibration.steps.setCurrentRow(0)
+    window.calibration.skip_delay.setChecked(True)
+    window.calibration.setup_page.next_btn.click()
+    app.processEvents()
+    assert window.calibration.steps.currentRow() == 2
+    window.calibration.direction_page.prev_btn.click()
+    app.processEvents()
+    assert window.calibration.steps.currentRow() == 0
+
+    window.close()
+    app.processEvents()
